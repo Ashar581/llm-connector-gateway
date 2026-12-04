@@ -1606,24 +1606,39 @@ firecrawl_build_native() {
       pnpm install --ignore-scripts || exit 1
 
     # Pre-fetch Cargo git dependencies (e.g. firecrawl/calamine) with retries
-    # using the system git CLI, so a transient network/SSL error is retried
-    # instead of killing the napi build.
-    local attempt fetched=0
+    # using the system git CLI. Only NETWORK-type failures are retried;
+    # a dependency-resolution conflict is deterministic, so it is reported
+    # immediately with diagnostics instead of being retried/masked.
+    local attempt fetched=0 fetch_log="${FIRECRAWL_LOG_DIR}/cargo-fetch.log"
+    : > "${fetch_log}"
+    local fetch_flags=()
+    if [[ -f Cargo.lock ]]; then
+      fetch_flags=(--locked)
+    else
+      firecrawl_log "WARNING: no Cargo.lock in ${native_dir}; Cargo will resolve versions fresh."
+    fi
     for attempt in 1 2 3 4 5; do
-      if cargo fetch --locked 2>>"${FIRECRAWL_LOG_DIR}/cargo-fetch.log" \
-         || cargo fetch 2>>"${FIRECRAWL_LOG_DIR}/cargo-fetch.log"; then
+      if cargo fetch "${fetch_flags[@]}" >>"${fetch_log}" 2>&1; then
         fetched=1
         break
+      fi
+      if grep -q 'failed to select a version\|cannot update the lock file\|conflict with previously selected' "${fetch_log}"; then
+        break   # not a network problem; retrying cannot help
       fi
       firecrawl_log "cargo fetch failed (attempt ${attempt}/5); retrying in $((attempt * 5))s..."
       sleep $((attempt * 5))
     done
     if [[ "$fetched" != "1" ]]; then
-      firecrawl_error "Could not fetch Cargo git dependencies. Last log lines:"
-      tail -20 "${FIRECRAWL_LOG_DIR}/cargo-fetch.log" >&2 2>/dev/null || true
-      firecrawl_error "Diagnosing github.com connectivity:"
-      git ls-remote https://github.com/firecrawl/calamine 2>&1 | head -3 >&2 || true
-      firecrawl_error "If this also fails, check proxy (HTTPS_PROXY), system clock, and CA certificates (apt-get install --reinstall ca-certificates)."
+      firecrawl_error "cargo fetch failed. Full log: ${fetch_log}"
+      tail -40 "${fetch_log}" >&2 2>/dev/null || true
+      firecrawl_error "---- diagnostics (please share these) ----"
+      firecrawl_error "cargo: $(cargo --version 2>&1)  rustc: $(rustc --version 2>&1)"
+      firecrawl_error "Cargo.lock present: $([[ -f Cargo.lock ]] && echo yes || echo NO)"
+      firecrawl_error "git status of Cargo files: $(git -C "${FIRECRAWL_SRC}" status --short -- apps/api/native 2>&1 | head -5 | tr '\n' ';')"
+      firecrawl_error "--- Cargo.toml (deps / patch sections) ---"
+      grep -nE 'kuchikiki|nodesig|calamine|^\[patch|^\[dependencies|git *=|branch *=|rev *=' Cargo.toml >&2 || true
+      firecrawl_error "--- Cargo.lock entries for kuchikiki/nodesig ---"
+      grep -n -A3 -E 'name = "(kuchikiki|nodesig)"' Cargo.lock >&2 2>/dev/null || true
       exit 1
     fi
 
