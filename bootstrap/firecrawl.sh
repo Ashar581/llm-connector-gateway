@@ -208,7 +208,40 @@ firecrawl_install_linux_prereqs() {
   return 0
 }
 
+firecrawl_configure_cargo_network() {
+  # Cargo's built-in libgit2 client frequently fails with
+  # "SSL error: unknown error; class=Ssl (16)" (proxies, custom CAs, old
+  # OpenSSL/libgit2 combos, flaky TLS). Using the system git CLI avoids it.
+  export CARGO_NET_GIT_FETCH_WITH_CLI=true
+  export CARGO_NET_RETRY="${CARGO_NET_RETRY:-10}"
+  export CARGO_HTTP_TIMEOUT="${CARGO_HTTP_TIMEOUT:-120}"
+  export CARGO_HTTP_MULTIPLEXING="${CARGO_HTTP_MULTIPLEXING:-false}"
+
+  # Make git (used by cargo now) tolerant of slow/flaky links and aware of
+  # the system CA bundle.
+  export GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1000}"
+  export GIT_HTTP_LOW_SPEED_TIME="${GIT_HTTP_LOW_SPEED_TIME:-60}"
+  if [[ -z "${GIT_SSL_CAINFO:-}" ]]; then
+    local ca
+    for ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+      if [[ -f "$ca" ]]; then
+        export GIT_SSL_CAINFO="$ca"
+        export CARGO_HTTP_CAINFO="${CARGO_HTTP_CAINFO:-$ca}"
+        break
+      fi
+    done
+  fi
+
+  # Persist for any nested cargo invocation (napi-rs runs `cargo metadata`).
+  mkdir -p "${CARGO_HOME:-${HOME}/.cargo}"
+  local cfg="${CARGO_HOME:-${HOME}/.cargo}/config.toml"
+  if ! grep -qs 'git-fetch-with-cli' "$cfg" 2>/dev/null; then
+    printf '\n[net]\ngit-fetch-with-cli = true\nretry = 10\n' >> "$cfg"
+  fi
+}
+
 firecrawl_ensure_rust() {
+  firecrawl_configure_cargo_network
   if command -v cargo >/dev/null 2>&1; then
     return 0
   fi
@@ -1561,6 +1594,7 @@ firecrawl_build_native() {
     return 1
   }
 
+  firecrawl_configure_cargo_network
   firecrawl_log "Building Firecrawl Rust native module (@mendable/firecrawl-rs)..."
   (
     cd "${native_dir}"
@@ -1569,9 +1603,35 @@ firecrawl_build_native() {
     # also suppresses this workspace package's install/build hook, so build
     # the Rust N-API addon explicitly here.
     pnpm install --frozen-lockfile --ignore-scripts 2>/dev/null || \
-      pnpm install --ignore-scripts
-    pnpm run build
-  )
+      pnpm install --ignore-scripts || exit 1
+
+    # Pre-fetch Cargo git dependencies (e.g. firecrawl/calamine) with retries
+    # using the system git CLI, so a transient network/SSL error is retried
+    # instead of killing the napi build.
+    local attempt fetched=0
+    for attempt in 1 2 3 4 5; do
+      if cargo fetch --locked 2>>"${FIRECRAWL_LOG_DIR}/cargo-fetch.log" \
+         || cargo fetch 2>>"${FIRECRAWL_LOG_DIR}/cargo-fetch.log"; then
+        fetched=1
+        break
+      fi
+      firecrawl_log "cargo fetch failed (attempt ${attempt}/5); retrying in $((attempt * 5))s..."
+      sleep $((attempt * 5))
+    done
+    if [[ "$fetched" != "1" ]]; then
+      firecrawl_error "Could not fetch Cargo git dependencies. Last log lines:"
+      tail -20 "${FIRECRAWL_LOG_DIR}/cargo-fetch.log" >&2 2>/dev/null || true
+      firecrawl_error "Diagnosing github.com connectivity:"
+      git ls-remote https://github.com/firecrawl/calamine 2>&1 | head -3 >&2 || true
+      firecrawl_error "If this also fails, check proxy (HTTPS_PROXY), system clock, and CA certificates (apt-get install --reinstall ca-certificates)."
+      exit 1
+    fi
+
+    pnpm run build || exit 1
+  ) || {
+    firecrawl_error "Rust native module build failed."
+    return 1
+  }
 
   # napi-rs generates the platform .node addon alongside the JS wrapper.
   # Validate the native N-API addon for the actual host architecture.
