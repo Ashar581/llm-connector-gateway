@@ -1584,6 +1584,59 @@ LOGGING_LEVEL=info
 EOF
 }
 
+# Firecrawl v2.11.0 ships no Cargo.lock for apps/api/native, and its Cargo.toml
+# depends on nodesig as an UNPINNED git dependency (follows the default branch).
+# Upstream's nodesig HEAD has since moved to kuchikiki "^0.8.9-speedreader",
+# which cannot coexist with firecrawl_rs's own kuchikiki = "0.8.2". Pin nodesig
+# to the newest commit whose Cargo.toml does not require the speedreader fork.
+# Override with FIRECRAWL_NODESIG_REV=<sha> to force a specific commit.
+# Must run with cwd = apps/api/native.
+firecrawl_pin_nodesig() {
+  local toml="Cargo.toml"
+  [[ -f "$toml" ]] || return 0
+  grep -q '^nodesig' "$toml" || return 0
+
+  # Already pinned (by us on a previous run, or by upstream).
+  if grep -E '^nodesig' "$toml" | grep -q 'rev *='; then
+    firecrawl_log "nodesig already pinned: $(grep -E '^nodesig' "$toml")"
+    return 0
+  fi
+
+  local url rev="${FIRECRAWL_NODESIG_REV:-}"
+  url="$(sed -nE 's/^nodesig *= *\{[^}]*git *= *"([^"]+)".*/\1/p' "$toml")"
+  [[ -n "$url" ]] || { firecrawl_error "Could not parse nodesig git URL from $toml"; return 1; }
+
+  if [[ -z "$rev" ]]; then
+    firecrawl_log "Finding a nodesig commit compatible with kuchikiki 0.8.2..."
+    local tmp c
+    tmp="$(mktemp -d)"
+    if ! git clone --quiet --bare "$url" "${tmp}/nodesig.git" 2>>"${FIRECRAWL_LOG_DIR}/cargo-fetch.log"; then
+      rm -rf "$tmp"
+      firecrawl_error "Could not clone ${url} to select a compatible commit."
+      return 1
+    fi
+    # rev-list is newest-first: take the newest commit without the speedreader fork.
+    while IFS= read -r c; do
+      if ! git -C "${tmp}/nodesig.git" show "${c}:Cargo.toml" 2>/dev/null \
+           | grep -E '^[[:space:]]*kuchikiki' | grep -q 'speedreader'; then
+        rev="$c"
+        break
+      fi
+    done < <(git -C "${tmp}/nodesig.git" rev-list HEAD -- Cargo.toml)
+    rm -rf "$tmp"
+  fi
+
+  [[ -n "$rev" ]] || {
+    firecrawl_error "No nodesig commit without the kuchikiki speedreader requirement was found."
+    firecrawl_error "Set FIRECRAWL_NODESIG_REV=<sha> manually, or relax kuchikiki in ${toml}."
+    return 1
+  }
+
+  sed -i.bak -E "s#^(nodesig *= *\{[^}]*git *= *\"[^\"]+\")#\1, rev = \"${rev}\"#" "$toml"
+  rm -f "${toml}.bak"
+  firecrawl_log "Pinned nodesig to ${rev}: $(grep -E '^nodesig' "$toml")"
+}
+
 firecrawl_build_native() {
   local native_dir="${FIRECRAWL_SRC}/apps/api/native"
   local native_pkg="${native_dir}/package.json"
@@ -1604,6 +1657,9 @@ firecrawl_build_native() {
     # the Rust N-API addon explicitly here.
     pnpm install --frozen-lockfile --ignore-scripts 2>/dev/null || \
       pnpm install --ignore-scripts || exit 1
+
+    # Resolve the nodesig/kuchikiki version conflict before Cargo resolves.
+    firecrawl_pin_nodesig || exit 1
 
     # Pre-fetch Cargo git dependencies (e.g. firecrawl/calamine) with retries
     # using the system git CLI. Only NETWORK-type failures are retried;
